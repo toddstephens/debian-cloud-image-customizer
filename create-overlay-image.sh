@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec /bin/bash "$0" "$@"
+fi
 set -euo pipefail
 
 BASE_IMAGE=""
@@ -19,6 +22,7 @@ DISABLE_IPV6=""
 PACKAGES_INPUT=""
 PACKAGE_FILE=""
 PKG_MODE_SET=0
+DEBUG_MODE="no"
 
 declare -a SSH_KEY_SOURCE_FILES=()
 declare -a SSH_PUBKEY_ARGS=()
@@ -82,6 +86,9 @@ Libvirt Registration & Boot Options (virt-install):
       --libvirt-net SPEC      Libvirt network (default: 'network=default', or e.g. 'bridge=br0')
       --os-variant NAME       OS variant for virt-install (default: auto-detect debian13)
       --connect URI           Libvirt connection URI (default: qemu:///system)
+
+Diagnostics:
+  -d, --debug                 Enable verbose virt-customize output (-v) and guest sh trace
   -h, --help                  Show this help message
 EOF
 }
@@ -93,9 +100,15 @@ require_arg() {
   fi
 }
 
+# POSIX-safe single-quoting helper for generating /bin/sh guest scripts
+sh_quote() {
+  local val="${1:-}"
+  printf "'%s'" "${val//\'/\'\\\'\'}"
+}
+
 set_net_mode() {
   local requested="${1,,}"
-  requested="${requested//[[:space:]\"\']/}"
+  requested="${requested//[^a-z]/}"
   if [[ -n "$NET_MODE" && "$NET_MODE" != "$requested" ]]; then
     echo "Error: Conflicting networking options ('${NET_MODE}' vs '${requested}')." >&2
     exit 1
@@ -316,6 +329,10 @@ while [[ $# -gt 0 ]]; do
     LIBVIRT_URI="$2"
     shift 2
     ;;
+  -d | --debug)
+    DEBUG_MODE="yes"
+    shift
+    ;;
   -h | --help)
     usage
     exit 0
@@ -410,7 +427,7 @@ ROOT_SSH_KEY="${ROOT_SSH_KEY:-no}"
 if [[ -z "$NET_MODE" ]]; then
   read -r -p "Networking mode [dhcp/static] (default: dhcp): " NET_MODE
   NET_MODE="${NET_MODE,,}"
-  NET_MODE="${NET_MODE//[[:space:]\"\']/}"
+  NET_MODE="${NET_MODE//[^a-z]/}"
   NET_MODE="${NET_MODE:-dhcp}"
 fi
 
@@ -950,69 +967,72 @@ expand_overlay_offline() {
   return 0
 }
 
-# Build the guest customization script
+# Build the guest customization script in strict POSIX /bin/sh (dash-safe)
 GUEST_SCRIPT="$TMP_DIR/guest-setup.sh"
 cat >"$GUEST_SCRIPT" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
-GUEST_HOSTNAME=$(printf '%q' "$GUEST_HOSTNAME")
-SHORT_HOST=$(printf '%q' "$SHORT_HOST")
-ADMIN_USER=$(printf '%q' "$ADMIN_USER")
-ADMIN_UID=$(printf '%q' "$ADMIN_UID")
-NET_MODE=$(printf '%q' "$NET_MODE")
-IFACE=$(printf '%q' "$IFACE")
-STATIC_IP=$(printf '%q' "$STATIC_IP")
-GATEWAY=$(printf '%q' "$GATEWAY")
-DNS_SPACE=$(printf '%q' "$DNS_SPACE")
-DNS_YAML=$(printf '%q' "$DNS_YAML")
-DNS_SEMI=$(printf '%q' "$DNS_SEMI")
-DISABLE_IPV6=$(printf '%q' "$DISABLE_IPV6")
-HAS_PACKAGES=$(printf '%q' "$HAS_PACKAGES")
-REGEN_HOST_KEYS=$(printf '%q' "$REGEN_HOST_KEYS")
-HAS_SSH_KEYS=$(printf '%q' "$HAS_SSH_KEYS")
+GUEST_HOSTNAME=$(sh_quote "$GUEST_HOSTNAME")
+SHORT_HOST=$(sh_quote "$SHORT_HOST")
+ADMIN_USER=$(sh_quote "$ADMIN_USER")
+ADMIN_UID=$(sh_quote "$ADMIN_UID")
+NET_MODE=$(sh_quote "$NET_MODE")
+IFACE=$(sh_quote "$IFACE")
+STATIC_IP=$(sh_quote "$STATIC_IP")
+GATEWAY=$(sh_quote "$GATEWAY")
+DNS_SPACE=$(sh_quote "$DNS_SPACE")
+DNS_YAML=$(sh_quote "$DNS_YAML")
+DNS_SEMI=$(sh_quote "$DNS_SEMI")
+DISABLE_IPV6=$(sh_quote "$DISABLE_IPV6")
+HAS_PACKAGES=$(sh_quote "$HAS_PACKAGES")
+REGEN_HOST_KEYS=$(sh_quote "$REGEN_HOST_KEYS")
+HAS_SSH_KEYS=$(sh_quote "$HAS_SSH_KEYS")
+DEBUG_GUEST=$(sh_quote "$DEBUG_MODE")
 EOF
 
 cat >>"$GUEST_SCRIPT" <<'EOF'
-# Enforce normalized, valid NET_MODE inside the guest environment
-NET_MODE="${NET_MODE,,}"
-NET_MODE="${NET_MODE//[[:space:]\"\']/}"
-if [[ "$NET_MODE" != "dhcp" && "$NET_MODE" != "static" ]]; then
-    echo "Error: Guest setup received invalid NET_MODE='${NET_MODE}'." >&2
-    exit 1
+if [ "$DEBUG_GUEST" = "yes" ]; then
+    set -x
 fi
-if [[ "$NET_MODE" == "static" && ( -z "$STATIC_IP" || -z "$GATEWAY" ) ]]; then
+
+# Enforce normalized, valid NET_MODE in pure POSIX sh
+NET_MODE="$(printf '%s' "$NET_MODE" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z')"
+case "$NET_MODE" in
+    dhcp|static) ;;
+    *)
+        echo "Error: Guest setup received invalid NET_MODE='${NET_MODE}'." >&2
+        exit 1
+        ;;
+esac
+if [ "$NET_MODE" = "static" ] && { [ -z "$STATIC_IP" ] || [ -z "$GATEWAY" ]; }; then
     echo "Error: Static networking requires non-empty STATIC_IP and GATEWAY." >&2
     exit 1
 fi
 
 is_unit_enabled() {
-    local unit="$1"
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "$unit" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
+    command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "$1" >/dev/null 2>&1
 }
 
 write_static_resolv_if_unmanaged() {
-    [[ -z "$DNS_SPACE" ]] && return 0
-    if ! is_unit_enabled systemd-resolved.service && [[ ! -L /etc/resolv.conf ]]; then
+    if [ -z "$DNS_SPACE" ]; then
+        return 0
+    fi
+    if ! is_unit_enabled systemd-resolved.service && [ ! -L /etc/resolv.conf ]; then
         : > /etc/resolv.conf
-        local ns
         for ns in $DNS_SPACE; do
-            echo "nameserver $ns" >> /etc/resolv.conf
+            printf 'nameserver %s\n' "$ns" >> /etc/resolv.conf
         done
     fi
 }
 
 # 1. Align /etc/hosts with hostname and keep cloud-init from overwriting it
-if [[ "$GUEST_HOSTNAME" == *.* ]]; then
-    HOSTS_LINE="127.0.1.1 ${GUEST_HOSTNAME} ${SHORT_HOST}"
-else
-    HOSTS_LINE="127.0.1.1 ${SHORT_HOST}"
-fi
+case "$GUEST_HOSTNAME" in
+    *.*) HOSTS_LINE="127.0.1.1 ${GUEST_HOSTNAME} ${SHORT_HOST}" ;;
+    *)   HOSTS_LINE="127.0.1.1 ${SHORT_HOST}" ;;
+esac
 
-if [[ ! -f /etc/hosts ]]; then
+if [ ! -f /etc/hosts ]; then
     printf '127.0.0.1\tlocalhost\n' > /etc/hosts
 fi
 
@@ -1022,24 +1042,35 @@ else
     printf '%s\n' "$HOSTS_LINE" >> /etc/hosts
 fi
 
-if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-    cat > /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg <<HOSTCFG
+if [ -d /etc/cloud/cloud.cfg.d ]; then
+    cat > /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg <<'HOSTCFG'
 preserve_hostname: true
 HOSTCFG
-    cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<NETCFG
+    cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<'NETCFG'
 network: {config: disabled}
 NETCFG
 fi
 
 # 2. Create or update administrator user and grant sudo access
 if ! id -u "$ADMIN_USER" >/dev/null 2>&1; then
-    if [[ -n "$ADMIN_UID" ]]; then
-        useradd -m -u "$ADMIN_UID" -s /bin/bash "$ADMIN_USER"
+    if getent group "$ADMIN_USER" >/dev/null 2>&1; then
+        if [ -n "$ADMIN_UID" ]; then
+            useradd -m -g "$ADMIN_USER" -u "$ADMIN_UID" -s /bin/bash "$ADMIN_USER"
+        else
+            useradd -m -g "$ADMIN_USER" -s /bin/bash "$ADMIN_USER"
+        fi
     else
-        useradd -m -s /bin/bash "$ADMIN_USER"
+        if [ -n "$ADMIN_UID" ]; then
+            useradd -m -u "$ADMIN_UID" -s /bin/bash "$ADMIN_USER"
+        else
+            useradd -m -s /bin/bash "$ADMIN_USER"
+        fi
     fi
-elif [[ -n "$ADMIN_UID" ]]; then
-    usermod -u "$ADMIN_UID" "$ADMIN_USER"
+elif [ -n "$ADMIN_UID" ]; then
+    CURRENT_UID="$(id -u "$ADMIN_USER")"
+    if [ "$CURRENT_UID" != "$ADMIN_UID" ]; then
+        usermod -u "$ADMIN_UID" "$ADMIN_USER"
+    fi
 fi
 
 if getent group sudo >/dev/null 2>&1; then
@@ -1048,7 +1079,7 @@ fi
 
 # 3. Detect active guest network stack and write matching configuration
 NET_BACKEND=""
-if command -v netplan >/dev/null 2>&1 && [[ -d /etc/netplan ]]; then
+if command -v netplan >/dev/null 2>&1 && [ -d /etc/netplan ]; then
     NET_BACKEND="netplan"
 elif is_unit_enabled NetworkManager.service && command -v nmcli >/dev/null 2>&1; then
     NET_BACKEND="networkmanager"
@@ -1056,14 +1087,14 @@ elif is_unit_enabled systemd-networkd.service; then
     NET_BACKEND="networkd"
 elif command -v ifup >/dev/null 2>&1 || is_unit_enabled networking.service; then
     NET_BACKEND="ifupdown"
-elif [[ -d /etc/systemd/network ]]; then
+elif [ -d /etc/systemd/network ]; then
     NET_BACKEND="networkd"
 else
     NET_BACKEND="ifupdown"
 fi
 echo "Configuring guest networking (mode=${NET_MODE}, disable-ipv6=${DISABLE_IPV6}) via backend: ${NET_BACKEND}"
 
-if [[ "$NET_MODE" == "static" ]] && is_unit_enabled dhcpcd.service; then
+if [ "$NET_MODE" = "static" ] && is_unit_enabled dhcpcd.service; then
     systemctl disable dhcpcd.service >/dev/null 2>&1 || true
 fi
 
@@ -1083,7 +1114,7 @@ case "$NET_BACKEND" in
                     echo "        name: \"${NET_IFACE}\""
                     echo "      dhcp4: true"
                     echo "      dhcp-identifier: mac"
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "      dhcp6: false"
                         echo "      accept-ra: false"
                         echo "      link-local: []"
@@ -1107,7 +1138,7 @@ case "$NET_BACKEND" in
                     echo "        name: \"${NET_IFACE}\""
                     echo "      dhcp4: false"
                     echo "      dhcp6: false"
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "      accept-ra: false"
                         echo "      link-local: []"
                     fi
@@ -1116,7 +1147,7 @@ case "$NET_BACKEND" in
                     echo "      routes:"
                     echo "        - to: default"
                     echo "          via: ${GATEWAY}"
-                    if [[ -n "$DNS_YAML" ]]; then
+                    if [ -n "$DNS_YAML" ]; then
                         echo "      nameservers:"
                         echo "        addresses: [${DNS_YAML}]"
                     fi
@@ -1137,16 +1168,16 @@ case "$NET_BACKEND" in
                 {
                     echo "[Match]"
                     echo "Name=${NET_MATCH}"
-                    echo
+                    echo ""
                     echo "[Network]"
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "DHCP=ipv4"
                         echo "IPv6AcceptRA=no"
                         echo "LinkLocalAddressing=no"
                     else
                         echo "DHCP=yes"
                     fi
-                    echo
+                    echo ""
                     echo "[DHCPv4]"
                     echo "ClientIdentifier=mac"
                 } > /etc/systemd/network/05-primary.network
@@ -1159,7 +1190,7 @@ case "$NET_BACKEND" in
                 {
                     echo "[Match]"
                     echo "Name=${NET_MATCH}"
-                    echo
+                    echo ""
                     echo "[Network]"
                     echo "DHCP=no"
                     echo "Address=${STATIC_IP}"
@@ -1167,7 +1198,7 @@ case "$NET_BACKEND" in
                     for ns in $DNS_SPACE; do
                         echo "DNS=${ns}"
                     done
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "IPv6AcceptRA=no"
                         echo "LinkLocalAddressing=no"
                     fi
@@ -1180,8 +1211,8 @@ case "$NET_BACKEND" in
         cat /etc/systemd/network/05-primary.network
         echo "-----------------------------------------------------"
         systemctl enable systemd-networkd.service >/dev/null 2>&1 || true
-        if ! is_unit_enabled networking.service && [[ -d /etc/network ]]; then
-            cat > /etc/network/interfaces <<IFNOTE
+        if ! is_unit_enabled networking.service && [ -d /etc/network ]; then
+            cat > /etc/network/interfaces <<'IFNOTE'
 # Networking on this VM is managed by systemd-networkd.
 # Active configuration: /etc/systemd/network/05-primary.network
 IFNOTE
@@ -1190,17 +1221,19 @@ IFNOTE
 
     networkmanager)
         mkdir -p /etc/NetworkManager/system-connections
-        if compgen -G "/etc/NetworkManager/system-connections/*" >/dev/null; then
-            grep -l 'type=ethernet' /etc/NetworkManager/system-connections/* 2>/dev/null | xargs -r rm -f
-        fi
+        for nmf in /etc/NetworkManager/system-connections/*; do
+            if [ -f "$nmf" ] && grep -q 'type=ethernet' "$nmf" 2>/dev/null; then
+                rm -f "$nmf"
+            fi
+        done
         rm -f /etc/network/interfaces.d/* 2>/dev/null || true
-        if [[ -f /etc/network/interfaces ]]; then
-            cat > /etc/network/interfaces <<NMLO
+        if [ -f /etc/network/interfaces ]; then
+            cat > /etc/network/interfaces <<'NMLO'
 auto lo
 iface lo inet loopback
 NMLO
         fi
-        CONN_UUID="$(< /proc/sys/kernel/random/uuid)"
+        CONN_UUID="$(cat /proc/sys/kernel/random/uuid)"
         case "$NET_MODE" in
             dhcp)
                 {
@@ -1209,15 +1242,17 @@ NMLO
                     echo "uuid=${CONN_UUID}"
                     echo "type=ethernet"
                     echo "autoconnect=true"
-                    [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
-                    echo
+                    if [ -n "$IFACE" ]; then
+                        echo "interface-name=${IFACE}"
+                    fi
+                    echo ""
                     echo "[ethernet]"
-                    echo
+                    echo ""
                     echo "[ipv4]"
                     echo "method=auto"
-                    echo
+                    echo ""
                     echo "[ipv6]"
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "method=disabled"
                     else
                         echo "method=auto"
@@ -1235,17 +1270,21 @@ NMLO
                     echo "uuid=${CONN_UUID}"
                     echo "type=ethernet"
                     echo "autoconnect=true"
-                    [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
-                    echo
+                    if [ -n "$IFACE" ]; then
+                        echo "interface-name=${IFACE}"
+                    fi
+                    echo ""
                     echo "[ethernet]"
-                    echo
+                    echo ""
                     echo "[ipv4]"
                     echo "method=manual"
                     echo "address1=${STATIC_IP},${GATEWAY}"
-                    [[ -n "$DNS_SEMI" ]] && echo "dns=${DNS_SEMI};"
-                    echo
+                    if [ -n "$DNS_SEMI" ]; then
+                        echo "dns=${DNS_SEMI};"
+                    fi
+                    echo ""
                     echo "[ipv6]"
-                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    if [ "$DISABLE_IPV6" = "yes" ]; then
                         echo "method=disabled"
                     else
                         echo "method=auto"
@@ -1259,7 +1298,7 @@ NMLO
     ifupdown)
         mkdir -p /etc/network /etc/network/interfaces.d
         EXISTING_NIC=""
-        if [[ -z "$IFACE" && -f /etc/network/interfaces ]]; then
+        if [ -z "$IFACE" ] && [ -f /etc/network/interfaces ]; then
             EXISTING_NIC="$(awk '$1 == "iface" && $2 != "lo" {print $2; exit}' /etc/network/interfaces || true)"
         fi
         rm -f /etc/network/interfaces.d/*
@@ -1302,16 +1341,18 @@ IFCFG
                 ;;
         esac
 
-        if [[ -z "$IFACE" ]] && command -v systemctl >/dev/null 2>&1; then
+        if [ -z "$IFACE" ] && command -v systemctl >/dev/null 2>&1; then
             mkdir -p /usr/local/sbin
             cat > /usr/local/sbin/sync-ifupdown-nic.sh <<'NICSYNC'
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 udevadm settle --timeout=5 >/dev/null 2>&1 || true
 cfg_nic="$(awk '$1 == "iface" && $2 != "lo" {print $2; exit}' /etc/network/interfaces || true)"
-[[ -z "$cfg_nic" || -e "/sys/class/net/${cfg_nic}" ]] && exit 0
+if [ -z "$cfg_nic" ] || [ -e "/sys/class/net/${cfg_nic}" ]; then
+    exit 0
+fi
 real_nic="$(ls -1 /sys/class/net | grep -E '^(en|eth)' | head -n 1 || true)"
-if [[ -n "$real_nic" && "$real_nic" != "$cfg_nic" ]]; then
+if [ -n "$real_nic" ] && [ "$real_nic" != "$cfg_nic" ]; then
     sed -i -E "s/\b${cfg_nic}\b/${real_nic}/g" /etc/network/interfaces
 fi
 NICSYNC
@@ -1337,9 +1378,9 @@ NICUNIT
 esac
 
 # 4. Apply persistent IPv6 sysctl setting
-if [[ "$DISABLE_IPV6" == "yes" ]]; then
+if [ "$DISABLE_IPV6" = "yes" ]; then
     mkdir -p /etc/sysctl.d
-    cat > /etc/sysctl.d/99-disable-ipv6.conf <<SYSCTL
+    cat > /etc/sysctl.d/99-disable-ipv6.conf <<'SYSCTL'
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
 net.ipv6.conf.lo.disable_ipv6 = 1
@@ -1350,40 +1391,44 @@ else
 fi
 
 # 5. Regenerate unique SSH host keys per overlay
-if [[ "$REGEN_HOST_KEYS" == "yes" ]]; then
+if [ "$REGEN_HOST_KEYS" = "yes" ]; then
     rm -f /etc/ssh/ssh_host_*
-    if command -v ssh-keygen >/dev/null 2>&1 && [[ -d /etc/ssh ]]; then
+    if command -v ssh-keygen >/dev/null 2>&1 && [ -d /etc/ssh ]; then
         ssh-keygen -A
         for priv_key in /etc/ssh/ssh_host_*_key; do
-            [[ -f "$priv_key" ]] && chmod 600 "$priv_key"
+            if [ -f "$priv_key" ]; then
+                chmod 600 "$priv_key"
+            fi
         done
         for pub_key in /etc/ssh/ssh_host_*_key.pub; do
-            [[ -f "$pub_key" ]] && chmod 644 "$pub_key"
+            if [ -f "$pub_key" ]; then
+                chmod 644 "$pub_key"
+            fi
         done
-        if [[ -f /etc/ssh/ssh_host_ed25519_key.pub ]]; then
+        if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
             echo "Generated guest ED25519 SSH host key fingerprint:"
             ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub
         fi
-        if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-            cat > /etc/cloud/cloud.cfg.d/99-preserve-ssh-hostkeys.cfg <<SSHCFG
+        if [ -d /etc/cloud/cloud.cfg.d ]; then
+            cat > /etc/cloud/cloud.cfg.d/99-preserve-ssh-hostkeys.cfg <<'SSHCFG'
 ssh_deletekeys: false
 SSHCFG
         fi
     fi
 fi
 
-if [[ "$HAS_SSH_KEYS" == "yes" && ! -x /usr/sbin/sshd ]]; then
+if [ "$HAS_SSH_KEYS" = "yes" ] && [ ! -x /usr/sbin/sshd ]; then
     echo "Warning: SSH public key(s) queued, but openssh-server (/usr/sbin/sshd) is not installed in this image." >&2
 fi
 
 # 6. Clean cached .deb archives if packages were installed
-if [[ "$HAS_PACKAGES" == "yes" ]] && command -v apt-get >/dev/null 2>&1; then
+if [ "$HAS_PACKAGES" = "yes" ] && command -v apt-get >/dev/null 2>&1; then
     apt-get clean
 fi
 
 # 7. Reset machine-id so each overlay generates a unique ID on first boot
 : > /etc/machine-id
-if [[ -f /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]]; then
+if [ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]; then
     rm -f /var/lib/dbus/machine-id
     ln -s /etc/machine-id /var/lib/dbus/machine-id
 fi
@@ -1408,7 +1453,11 @@ if [[ -n "$DISK_SIZE" ]]; then
 fi
 
 # Assemble virt-customize arguments in execution order
-VIRT_ARGS=(
+VIRT_ARGS=()
+if [[ "$DEBUG_MODE" == "yes" ]]; then
+  VIRT_ARGS+=(-v)
+fi
+VIRT_ARGS+=(
   -a "$OVERLAY_ABS"
   --password-crypto sha512
   --hostname "$GUEST_HOSTNAME"
@@ -1417,8 +1466,8 @@ VIRT_ARGS=(
 if [[ "$NEED_FIRSTBOOT_RESIZE" == "yes" ]]; then
   FB_RESIZE="$TMP_DIR/firstboot-resize.sh"
   cat >"$FB_RESIZE" <<'FBRESIZE'
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 root_src="$(findmnt -n -o SOURCE /)"
 disk_dev="/dev/$(lsblk -no PKNAME "$root_src" | head -n 1)"
 part_num="$(cat "/sys/class/block/$(basename "$root_src")/partition")"
