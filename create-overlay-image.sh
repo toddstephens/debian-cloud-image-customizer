@@ -58,6 +58,8 @@ SSH Key & Host-Key Options:
 
 Guest Networking & Package Options:
   -n, --net MODE              Networking mode: dhcp or static
+      --dhcp                  Shorthand for --net dhcp
+      --static                Shorthand for --net static
   -i, --iface NAME            Guest NIC name (default: auto-match primary Ethernet NIC)
       --ip CIDR               Static IPv4 address with prefix (e.g., 192.168.122.50/24)
       --gw IP                 Default IPv4 gateway (e.g., 192.168.122.1)
@@ -89,6 +91,16 @@ require_arg() {
     echo "Error: Option '$1' requires an argument." >&2
     exit 1
   fi
+}
+
+set_net_mode() {
+  local requested="${1,,}"
+  requested="${requested//[[:space:]\"\']/}"
+  if [[ -n "$NET_MODE" && "$NET_MODE" != "$requested" ]]; then
+    echo "Error: Conflicting networking options ('${NET_MODE}' vs '${requested}')." >&2
+    exit 1
+  fi
+  NET_MODE="$requested"
 }
 
 detect_default_ssh_key() {
@@ -198,8 +210,16 @@ while [[ $# -gt 0 ]]; do
     ;;
   -n | --net)
     require_arg "$@"
-    NET_MODE="${2,,}"
+    set_net_mode "$2"
     shift 2
+    ;;
+  --dhcp)
+    set_net_mode "dhcp"
+    shift
+    ;;
+  --static)
+    set_net_mode "static"
+    shift
     ;;
   -i | --iface)
     require_arg "$@"
@@ -390,11 +410,17 @@ ROOT_SSH_KEY="${ROOT_SSH_KEY:-no}"
 if [[ -z "$NET_MODE" ]]; then
   read -r -p "Networking mode [dhcp/static] (default: dhcp): " NET_MODE
   NET_MODE="${NET_MODE,,}"
+  NET_MODE="${NET_MODE//[[:space:]\"\']/}"
   NET_MODE="${NET_MODE:-dhcp}"
 fi
 
 if [[ "$NET_MODE" != "dhcp" && "$NET_MODE" != "static" ]]; then
-  echo "Error: Networking mode must be 'dhcp' or 'static'." >&2
+  echo "Error: Networking mode must be 'dhcp' or 'static' (got '$NET_MODE')." >&2
+  exit 1
+fi
+
+if [[ "$NET_MODE" == "dhcp" && (-n "$STATIC_IP" || -n "$GATEWAY") ]]; then
+  echo "Error: Static --ip/--gw options cannot be combined with DHCP networking mode." >&2
   exit 1
 fi
 
@@ -403,6 +429,9 @@ if [[ "$NET_MODE" == "static" ]]; then
   [[ -z "$GATEWAY" ]] && read -r -p "Default IPv4 gateway (e.g., 192.168.122.1): " GATEWAY
   [[ -z "$DNS_INPUT" ]] && read -r -p "DNS servers (default: 1.1.1.1,8.8.8.8): " DNS_INPUT
   DNS_INPUT="${DNS_INPUT:-1.1.1.1,8.8.8.8}"
+
+  STATIC_IP="${STATIC_IP//[[:space:]]/}"
+  GATEWAY="${GATEWAY//[[:space:]]/}"
 
   if [[ "$STATIC_IP" != */* ]]; then
     echo "Error: Static IP must include CIDR prefix length (for example, /24)." >&2
@@ -945,6 +974,18 @@ HAS_SSH_KEYS=$(printf '%q' "$HAS_SSH_KEYS")
 EOF
 
 cat >>"$GUEST_SCRIPT" <<'EOF'
+# Enforce normalized, valid NET_MODE inside the guest environment
+NET_MODE="${NET_MODE,,}"
+NET_MODE="${NET_MODE//[[:space:]\"\']/}"
+if [[ "$NET_MODE" != "dhcp" && "$NET_MODE" != "static" ]]; then
+    echo "Error: Guest setup received invalid NET_MODE='${NET_MODE}'." >&2
+    exit 1
+fi
+if [[ "$NET_MODE" == "static" && ( -z "$STATIC_IP" || -z "$GATEWAY" ) ]]; then
+    echo "Error: Static networking requires non-empty STATIC_IP and GATEWAY." >&2
+    exit 1
+fi
+
 is_unit_enabled() {
     local unit="$1"
     if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "$unit" >/dev/null 2>&1; then
@@ -1020,7 +1061,7 @@ elif [[ -d /etc/systemd/network ]]; then
 else
     NET_BACKEND="ifupdown"
 fi
-echo "Configuring guest networking via detected backend: ${NET_BACKEND}"
+echo "Configuring guest networking (mode=${NET_MODE}, disable-ipv6=${DISABLE_IPV6}) via backend: ${NET_BACKEND}"
 
 if [[ "$NET_MODE" == "static" ]] && is_unit_enabled dhcpcd.service; then
     systemctl disable dhcpcd.service >/dev/null 2>&1 || true
@@ -1030,77 +1071,114 @@ case "$NET_BACKEND" in
     netplan)
         rm -f /etc/netplan/*.yaml /etc/systemd/network/*.network
         NET_IFACE="${IFACE:-e*}"
-        {
-            echo "network:"
-            echo "  version: 2"
-            echo "  renderer: networkd"
-            echo "  ethernets:"
-            echo "    primary:"
-            echo "      match:"
-            echo "        name: \"${NET_IFACE}\""
-            if [[ "$NET_MODE" == "dhcp" ]]; then
-                echo "      dhcp4: true"
-                if [[ "$DISABLE_IPV6" == "yes" ]]; then
+        case "$NET_MODE" in
+            dhcp)
+                {
+                    echo "network:"
+                    echo "  version: 2"
+                    echo "  renderer: networkd"
+                    echo "  ethernets:"
+                    echo "    primary:"
+                    echo "      match:"
+                    echo "        name: \"${NET_IFACE}\""
+                    echo "      dhcp4: true"
+                    echo "      dhcp-identifier: mac"
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "      dhcp6: false"
+                        echo "      accept-ra: false"
+                        echo "      link-local: []"
+                    else
+                        echo "      dhcp6: true"
+                    fi
+                } > /etc/netplan/01-netcfg.yaml
+                if grep -Eq 'dhcp4:[[:space:]]*false' /etc/netplan/01-netcfg.yaml; then
+                    echo "Error: Netplan DHCP verification failed." >&2
+                    exit 1
+                fi
+                ;;
+            static)
+                {
+                    echo "network:"
+                    echo "  version: 2"
+                    echo "  renderer: networkd"
+                    echo "  ethernets:"
+                    echo "    primary:"
+                    echo "      match:"
+                    echo "        name: \"${NET_IFACE}\""
+                    echo "      dhcp4: false"
                     echo "      dhcp6: false"
-                    echo "      accept-ra: false"
-                    echo "      link-local: []"
-                else
-                    echo "      dhcp6: true"
-                fi
-            else
-                echo "      dhcp4: false"
-                echo "      dhcp6: false"
-                if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                    echo "      accept-ra: false"
-                    echo "      link-local: []"
-                fi
-                echo "      addresses:"
-                echo "        - ${STATIC_IP}"
-                echo "      routes:"
-                echo "        - to: default"
-                echo "          via: ${GATEWAY}"
-                if [[ -n "$DNS_YAML" ]]; then
-                    echo "      nameservers:"
-                    echo "        addresses: [${DNS_YAML}]"
-                fi
-            fi
-        } > /etc/netplan/01-netcfg.yaml
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "      accept-ra: false"
+                        echo "      link-local: []"
+                    fi
+                    echo "      addresses:"
+                    echo "        - ${STATIC_IP}"
+                    echo "      routes:"
+                    echo "        - to: default"
+                    echo "          via: ${GATEWAY}"
+                    if [[ -n "$DNS_YAML" ]]; then
+                        echo "      nameservers:"
+                        echo "        addresses: [${DNS_YAML}]"
+                    fi
+                } > /etc/netplan/01-netcfg.yaml
+                write_static_resolv_if_unmanaged
+                ;;
+        esac
         chmod 600 /etc/netplan/01-netcfg.yaml
         netplan generate >/dev/null 2>&1 || true
-        [[ "$NET_MODE" == "static" ]] && write_static_resolv_if_unmanaged
         ;;
 
     networkd)
         mkdir -p /etc/systemd/network
         rm -f /etc/systemd/network/*.network /etc/network/interfaces.d/* 2>/dev/null || true
         NET_MATCH="${IFACE:-en* eth*}"
-        {
-            echo "[Match]"
-            echo "Name=${NET_MATCH}"
-            echo
-            echo "[Network]"
-            if [[ "$NET_MODE" == "dhcp" ]]; then
-                if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                    echo "DHCP=ipv4"
-                    echo "IPv6AcceptRA=no"
-                    echo "LinkLocalAddressing=ipv4"
-                else
-                    echo "DHCP=yes"
+        case "$NET_MODE" in
+            dhcp)
+                {
+                    echo "[Match]"
+                    echo "Name=${NET_MATCH}"
+                    echo
+                    echo "[Network]"
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "DHCP=ipv4"
+                        echo "IPv6AcceptRA=no"
+                        echo "LinkLocalAddressing=no"
+                    else
+                        echo "DHCP=yes"
+                    fi
+                    echo
+                    echo "[DHCPv4]"
+                    echo "ClientIdentifier=mac"
+                } > /etc/systemd/network/05-primary.network
+                if grep -Eq '^DHCP=no$' /etc/systemd/network/05-primary.network; then
+                    echo "Error: systemd-networkd DHCP verification failed on 05-primary.network." >&2
+                    exit 1
                 fi
-            else
-                echo "DHCP=no"
-                echo "Address=${STATIC_IP}"
-                echo "Gateway=${GATEWAY}"
-                for ns in $DNS_SPACE; do
-                    echo "DNS=${ns}"
-                done
-                if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                    echo "IPv6AcceptRA=no"
-                    echo "LinkLocalAddressing=no"
-                fi
-            fi
-        } > /etc/systemd/network/05-primary.network
+                ;;
+            static)
+                {
+                    echo "[Match]"
+                    echo "Name=${NET_MATCH}"
+                    echo
+                    echo "[Network]"
+                    echo "DHCP=no"
+                    echo "Address=${STATIC_IP}"
+                    echo "Gateway=${GATEWAY}"
+                    for ns in $DNS_SPACE; do
+                        echo "DNS=${ns}"
+                    done
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "IPv6AcceptRA=no"
+                        echo "LinkLocalAddressing=no"
+                    fi
+                } > /etc/systemd/network/05-primary.network
+                write_static_resolv_if_unmanaged
+                ;;
+        esac
         chmod 644 /etc/systemd/network/05-primary.network
+        echo "--- Active /etc/systemd/network/05-primary.network ---"
+        cat /etc/systemd/network/05-primary.network
+        echo "-----------------------------------------------------"
         systemctl enable systemd-networkd.service >/dev/null 2>&1 || true
         if ! is_unit_enabled networking.service && [[ -d /etc/network ]]; then
             cat > /etc/network/interfaces <<IFNOTE
@@ -1108,7 +1186,6 @@ case "$NET_BACKEND" in
 # Active configuration: /etc/systemd/network/05-primary.network
 IFNOTE
         fi
-        [[ "$NET_MODE" == "static" ]] && write_static_resolv_if_unmanaged
         ;;
 
     networkmanager)
@@ -1124,32 +1201,58 @@ iface lo inet loopback
 NMLO
         fi
         CONN_UUID="$(< /proc/sys/kernel/random/uuid)"
-        {
-            echo "[connection]"
-            echo "id=primary"
-            echo "uuid=${CONN_UUID}"
-            echo "type=ethernet"
-            echo "autoconnect=true"
-            [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
-            echo
-            echo "[ethernet]"
-            echo
-            echo "[ipv4]"
-            if [[ "$NET_MODE" == "dhcp" ]]; then
-                echo "method=auto"
-            else
-                echo "method=manual"
-                echo "address1=${STATIC_IP},${GATEWAY}"
-                [[ -n "$DNS_SEMI" ]] && echo "dns=${DNS_SEMI};"
-            fi
-            echo
-            echo "[ipv6]"
-            if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                echo "method=disabled"
-            else
-                echo "method=auto"
-            fi
-        } > /etc/NetworkManager/system-connections/primary.nmconnection
+        case "$NET_MODE" in
+            dhcp)
+                {
+                    echo "[connection]"
+                    echo "id=primary"
+                    echo "uuid=${CONN_UUID}"
+                    echo "type=ethernet"
+                    echo "autoconnect=true"
+                    [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
+                    echo
+                    echo "[ethernet]"
+                    echo
+                    echo "[ipv4]"
+                    echo "method=auto"
+                    echo
+                    echo "[ipv6]"
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "method=disabled"
+                    else
+                        echo "method=auto"
+                    fi
+                } > /etc/NetworkManager/system-connections/primary.nmconnection
+                if grep -Eq '^method=manual$' /etc/NetworkManager/system-connections/primary.nmconnection; then
+                    echo "Error: NetworkManager DHCP verification failed." >&2
+                    exit 1
+                fi
+                ;;
+            static)
+                {
+                    echo "[connection]"
+                    echo "id=primary"
+                    echo "uuid=${CONN_UUID}"
+                    echo "type=ethernet"
+                    echo "autoconnect=true"
+                    [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
+                    echo
+                    echo "[ethernet]"
+                    echo
+                    echo "[ipv4]"
+                    echo "method=manual"
+                    echo "address1=${STATIC_IP},${GATEWAY}"
+                    [[ -n "$DNS_SEMI" ]] && echo "dns=${DNS_SEMI};"
+                    echo
+                    echo "[ipv6]"
+                    if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                        echo "method=disabled"
+                    else
+                        echo "method=auto"
+                    fi
+                } > /etc/NetworkManager/system-connections/primary.nmconnection
+                ;;
+        esac
         chmod 600 /etc/NetworkManager/system-connections/primary.nmconnection
         ;;
 
@@ -1165,8 +1268,9 @@ NMLO
         fi
         NET_IFACE="${IFACE:-${EXISTING_NIC:-enp1s0}}"
 
-        if [[ "$NET_MODE" == "dhcp" ]]; then
-            cat > /etc/network/interfaces <<IFCFG
+        case "$NET_MODE" in
+            dhcp)
+                cat > /etc/network/interfaces <<IFCFG
 source /etc/network/interfaces.d/*
 
 auto lo
@@ -1176,8 +1280,13 @@ auto ${NET_IFACE}
 allow-hotplug ${NET_IFACE}
 iface ${NET_IFACE} inet dhcp
 IFCFG
-        else
-            cat > /etc/network/interfaces <<IFCFG
+                if grep -Eq 'inet[[:space:]]+static' /etc/network/interfaces; then
+                    echo "Error: ifupdown DHCP verification failed." >&2
+                    exit 1
+                fi
+                ;;
+            static)
+                cat > /etc/network/interfaces <<IFCFG
 source /etc/network/interfaces.d/*
 
 auto lo
@@ -1189,10 +1298,10 @@ iface ${NET_IFACE} inet static
     gateway ${GATEWAY}
     dns-nameservers ${DNS_SPACE}
 IFCFG
-            write_static_resolv_if_unmanaged
-        fi
+                write_static_resolv_if_unmanaged
+                ;;
+        esac
 
-        # Auto-align NIC name on boot (e.g., ens3 on BIOS i440fx vs enp1s0 on UEFI q35) when -i was not pinned
         if [[ -z "$IFACE" ]] && command -v systemctl >/dev/null 2>&1; then
             mkdir -p /usr/local/sbin
             cat > /usr/local/sbin/sync-ifupdown-nic.sh <<'NICSYNC'
@@ -1272,7 +1381,7 @@ if [[ "$HAS_PACKAGES" == "yes" ]] && command -v apt-get >/dev/null 2>&1; then
     apt-get clean
 fi
 
-# 7. Reset machine-id so each overlay generates a unique ID and DHCP lease on first boot
+# 7. Reset machine-id so each overlay generates a unique ID on first boot
 : > /etc/machine-id
 if [[ -f /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]]; then
     rm -f /var/lib/dbus/machine-id
