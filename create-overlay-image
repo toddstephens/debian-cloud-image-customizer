@@ -11,41 +11,57 @@ STATIC_IP=""
 GATEWAY=""
 DNS_INPUT=""
 DISABLE_IPV6=""
+PACKAGES_INPUT=""
+PACKAGE_FILE=""
+PKG_MODE_SET=0
 
 usage() {
     cat <<'EOF'
 Usage: create-overlay-image.sh [OPTIONS]
 
 Options:
-  -b, --base FILE          Path to base/template QCOW2 image
-  -o, --overlay FILE       Path for new overlay QCOW2 image
-  -u, --user USERNAME      Administrator username to create/update
-      --uid UID            Optional numeric UID for the administrator user
-  -n, --net MODE           Networking mode: dhcp or static
-  -i, --iface NAME         Guest NIC name (default: 'e*' for Netplan, 'enp1s0' for ifupdown)
-      --ip CIDR            Static IPv4 address with prefix (e.g., 192.168.122.50/24)
-      --gw IP              Default IPv4 gateway (e.g., 192.168.122.1)
-      --dns LIST           Comma- or space-separated DNS servers (default: 1.1.1.1,8.8.8.8)
-  -6, --disable-ipv6       Disable IPv6 in network config and sysctl
-      --enable-ipv6        Keep IPv6 enabled (skips interactive IPv6 prompt)
-  -h, --help               Show this help message
+  -b, --base FILE           Path to base/template QCOW2 image
+  -o, --overlay FILE        Path for new overlay QCOW2 image
+  -u, --user USERNAME       Administrator username to create/update
+      --uid UID             Optional numeric UID for the administrator user
+  -n, --net MODE            Networking mode: dhcp or static
+  -i, --iface NAME          Guest NIC name (default: 'e*' for Netplan, 'enp1s0' for ifupdown)
+      --ip CIDR             Static IPv4 address with prefix (e.g., 192.168.122.50/24)
+      --gw IP               Default IPv4 gateway (e.g., 192.168.122.1)
+      --dns LIST            Comma- or space-separated DNS servers (default: 1.1.1.1,8.8.8.8)
+  -6, --disable-ipv6        Disable IPv6 in network config and sysctl
+      --enable-ipv6         Keep IPv6 enabled (skips interactive IPv6 prompt)
+  -p, --packages LIST       Comma- or space-separated package names to install
+  -f, --package-file FILE   File containing package names to install (one per line)
+      --no-packages         Skip package installation without prompting
+  -h, --help                Show this help message
 EOF
+}
+
+require_arg() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: Option '$1' requires an argument." >&2
+        exit 1
+    fi
 }
 
 # Parse command-line options
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -b|--base)         BASE_IMAGE="${2:-}"; shift 2 ;;
-        -o|--overlay)      OVERLAY_IMAGE="${2:-}"; shift 2 ;;
-        -u|--user)         ADMIN_USER="${2:-}"; shift 2 ;;
-        --uid)             ADMIN_UID="${2:-}"; shift 2 ;;
-        -n|--net)          NET_MODE="${2,,}"; shift 2 ;;
-        -i|--iface)        IFACE="${2:-}"; shift 2 ;;
-        --ip)              STATIC_IP="${2:-}"; shift 2 ;;
-        --gw)              GATEWAY="${2:-}"; shift 2 ;;
-        --dns)             DNS_INPUT="${2:-}"; shift 2 ;;
+        -b|--base)         require_arg "$@"; BASE_IMAGE="$2"; shift 2 ;;
+        -o|--overlay)      require_arg "$@"; OVERLAY_IMAGE="$2"; shift 2 ;;
+        -u|--user)         require_arg "$@"; ADMIN_USER="$2"; shift 2 ;;
+        --uid)             require_arg "$@"; ADMIN_UID="$2"; shift 2 ;;
+        -n|--net)          require_arg "$@"; NET_MODE="${2,,}"; shift 2 ;;
+        -i|--iface)        require_arg "$@"; IFACE="$2"; shift 2 ;;
+        --ip)              require_arg "$@"; STATIC_IP="$2"; shift 2 ;;
+        --gw)              require_arg "$@"; GATEWAY="$2"; shift 2 ;;
+        --dns)             require_arg "$@"; DNS_INPUT="$2"; shift 2 ;;
         -6|--disable-ipv6) DISABLE_IPV6="yes"; shift ;;
         --enable-ipv6)     DISABLE_IPV6="no"; shift ;;
+        -p|--packages)     require_arg "$@"; PACKAGES_INPUT="${PACKAGES_INPUT:+$PACKAGES_INPUT }$2"; PKG_MODE_SET=1; shift 2 ;;
+        -f|--package-file) require_arg "$@"; PACKAGE_FILE="$2"; PKG_MODE_SET=1; shift 2 ;;
+        --no-packages)     PKG_MODE_SET=1; shift ;;
         -h|--help)         usage; exit 0 ;;
         *) echo "Error: Unknown option '$1'" >&2; usage; exit 1 ;;
     esac
@@ -99,7 +115,39 @@ if [[ -z "$DISABLE_IPV6" ]]; then
     esac
 fi
 
-# Validate paths and identifiers
+if [[ "$PKG_MODE_SET" -eq 0 ]]; then
+    while true; do
+        read -r -p "Install additional packages? [none/manual/file] (default: none): " pkg_choice
+        pkg_choice="${pkg_choice,,}"
+        pkg_choice="${pkg_choice:-none}"
+        case "$pkg_choice" in
+            none|n)
+                break
+                ;;
+            manual|m)
+                read -r -p "Enter package names (comma- or space-separated): " PACKAGES_INPUT
+                if [[ -z "${PACKAGES_INPUT//[[:space:],]/}" ]]; then
+                    echo "Error: Enter at least one package name, or choose 'none'." >&2
+                    continue
+                fi
+                break
+                ;;
+            file|f)
+                read -r -p "Path to package file (one package per line): " PACKAGE_FILE
+                if [[ -z "$PACKAGE_FILE" ]]; then
+                    echo "Error: Package file path cannot be empty." >&2
+                    continue
+                fi
+                break
+                ;;
+            *)
+                echo "Error: Please enter 'none', 'manual', or 'file'." >&2
+                ;;
+        esac
+    done
+fi
+
+# Validate paths and identifiers before prompting for passwords
 if [[ ! -f "$BASE_IMAGE" ]]; then
     echo "Error: Base image '$BASE_IMAGE' not found." >&2
     exit 1
@@ -112,9 +160,71 @@ if [[ ! "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
     echo "Error: Invalid username '$ADMIN_USER'." >&2
     exit 1
 fi
+if [[ "$ADMIN_USER" == "root" ]]; then
+    echo "Error: Administrator username must be a separate account from 'root'." >&2
+    exit 1
+fi
 if [[ -n "$ADMIN_UID" && ! "$ADMIN_UID" =~ ^[0-9]+$ ]]; then
     echo "Error: UID must be numeric." >&2
     exit 1
+fi
+
+# Collect, validate, and deduplicate package names
+declare -a PKG_LIST=()
+declare -A PKG_SEEN=()
+
+add_package() {
+    local pkg="$1"
+    [[ -z "$pkg" ]] && return 0
+    if [[ ! "$pkg" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]]; then
+        echo "Error: Invalid Debian package name '$pkg'." >&2
+        exit 1
+    fi
+    if [[ -z "${PKG_SEEN[$pkg]:-}" ]]; then
+        PKG_SEEN["$pkg"]=1
+        PKG_LIST+=("$pkg")
+    fi
+}
+
+if [[ -n "$PACKAGES_INPUT" ]]; then
+    while IFS= read -r tok; do
+        add_package "$tok"
+    done < <(printf '%s\n' "$PACKAGES_INPUT" | tr ', \t' '\n\n\n')
+fi
+
+if [[ -n "$PACKAGE_FILE" ]]; then
+    if [[ ! -f "$PACKAGE_FILE" || ! -r "$PACKAGE_FILE" ]]; then
+        echo "Error: Package file '$PACKAGE_FILE' not found or not readable." >&2
+        exit 1
+    fi
+    line_num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line_num=$((line_num + 1))
+        line="${line%%#*}"
+        line="${line//$'\r'/}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        if [[ "$line" =~ [[:space:],] ]]; then
+            echo "Error: '$PACKAGE_FILE' line $line_num must list only one package per line (found '$line')." >&2
+            exit 1
+        fi
+        add_package "$line"
+    done < "$PACKAGE_FILE"
+fi
+
+join_by_comma() {
+    local IFS=','
+    printf '%s' "$*"
+}
+
+PKG_CSV=""
+HAS_PACKAGES="no"
+if [[ "${#PKG_LIST[@]}" -gt 0 ]]; then
+    PKG_CSV="$(join_by_comma "${PKG_LIST[@]}")"
+    HAS_PACKAGES="yes"
+elif [[ -n "$PACKAGE_FILE" ]]; then
+    echo "Warning: '$PACKAGE_FILE' had no active package names; skipping package install." >&2
 fi
 
 # Normalize DNS server lists for both ifupdown and Netplan YAML
@@ -134,28 +244,51 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Capture password silently without storing it in bash history or ps output
+# Capture root password silently
 while true; do
-    read -r -s -p "Enter password for root and '${ADMIN_USER}': " ADMIN_PASS
+    read -r -s -p "Enter password for 'root': " ROOT_PASS
     echo
-    if [[ -z "$ADMIN_PASS" ]]; then
-        echo "Error: Password cannot be empty." >&2
+    if [[ -z "$ROOT_PASS" ]]; then
+        echo "Error: Root password cannot be empty." >&2
         continue
     fi
-    read -r -s -p "Confirm password: " ADMIN_PASS_CONFIRM
+    read -r -s -p "Confirm password for 'root': " ROOT_PASS_CONFIRM
     echo
-    if [[ "$ADMIN_PASS" != "$ADMIN_PASS_CONFIRM" ]]; then
-        echo "Error: Passwords do not match. Try again." >&2
+    if [[ "$ROOT_PASS" != "$ROOT_PASS_CONFIRM" ]]; then
+        echo "Error: Root passwords do not match. Try again." >&2
         continue
     fi
     break
 done
 
-PW_FILE="$TMP_DIR/pw_secret"
-touch "$PW_FILE"
-chmod 600 "$PW_FILE"
-printf '%s\n' "$ADMIN_PASS" > "$PW_FILE"
-unset ADMIN_PASS ADMIN_PASS_CONFIRM
+# Capture unique administrator password silently
+while true; do
+    read -r -s -p "Enter unique password for '${ADMIN_USER}': " ADMIN_PASS
+    echo
+    if [[ -z "$ADMIN_PASS" ]]; then
+        echo "Error: Password for '${ADMIN_USER}' cannot be empty." >&2
+        continue
+    fi
+    if [[ "$ADMIN_PASS" == "$ROOT_PASS" ]]; then
+        echo "Error: '${ADMIN_USER}' password must be different from the 'root' password." >&2
+        continue
+    fi
+    read -r -s -p "Confirm password for '${ADMIN_USER}': " ADMIN_PASS_CONFIRM
+    echo
+    if [[ "$ADMIN_PASS" != "$ADMIN_PASS_CONFIRM" ]]; then
+        echo "Error: Passwords for '${ADMIN_USER}' do not match. Try again." >&2
+        continue
+    fi
+    break
+done
+
+ROOT_PW_FILE="$TMP_DIR/root_pw_secret"
+ADMIN_PW_FILE="$TMP_DIR/admin_pw_secret"
+install -m 600 /dev/null "$ROOT_PW_FILE"
+install -m 600 /dev/null "$ADMIN_PW_FILE"
+printf '%s\n' "$ROOT_PASS" > "$ROOT_PW_FILE"
+printf '%s\n' "$ADMIN_PASS" > "$ADMIN_PW_FILE"
+unset ROOT_PASS ROOT_PASS_CONFIRM ADMIN_PASS ADMIN_PASS_CONFIRM
 
 # Build the guest customization script
 GUEST_SCRIPT="$TMP_DIR/guest-setup.sh"
@@ -172,6 +305,7 @@ GATEWAY=$(printf '%q' "$GATEWAY")
 DNS_SPACE=$(printf '%q' "$DNS_SPACE")
 DNS_YAML=$(printf '%q' "$DNS_YAML")
 DISABLE_IPV6=$(printf '%q' "$DISABLE_IPV6")
+HAS_PACKAGES=$(printf '%q' "$HAS_PACKAGES")
 EOF
 
 cat >> "$GUEST_SCRIPT" <<'EOF'
@@ -192,7 +326,6 @@ fi
 
 # 2. Configure guest networking (Netplan or /etc/network/interfaces)
 if [[ -d /etc/netplan ]]; then
-    # Prevent cloud-init from overwriting custom network settings on boot
     if [[ -d /etc/cloud/cloud.cfg.d ]]; then
         cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<NETCFG
 network: {config: disabled}
@@ -287,7 +420,12 @@ else
     rm -f /etc/sysctl.d/99-disable-ipv6.conf
 fi
 
-# 4. Reset machine-id so each overlay generates a unique ID and DHCP lease on first boot
+# 4. Clean cached .deb archives if packages were installed so the overlay stays small
+if [[ "$HAS_PACKAGES" == "yes" ]] && command -v apt-get >/dev/null 2>&1; then
+    apt-get clean
+fi
+
+# 5. Reset machine-id so each overlay generates a unique ID and DHCP lease on first boot
 : > /etc/machine-id
 if [[ -f /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]]; then
     rm -f /var/lib/dbus/machine-id
@@ -302,13 +440,25 @@ echo "Creating overlay image '$OVERLAY_IMAGE' backed by '$BASE_ABS'..."
 qemu-img create -f qcow2 -F qcow2 -b "$BASE_ABS" "$OVERLAY_IMAGE"
 OVERLAY_CREATED=1
 
-# Customize the offline overlay image
-echo "Injecting user credentials and networking configuration ($NET_MODE, disable-ipv6=$DISABLE_IPV6)..."
-virt-customize -a "$OVERLAY_IMAGE" \
-    --password-crypto sha512 \
-    --run "$GUEST_SCRIPT" \
-    --root-password "file:$PW_FILE" \
-    --password "${ADMIN_USER}:file:$PW_FILE"
+# Assemble virt-customize arguments in execution order
+VIRT_ARGS=(
+    -a "$OVERLAY_IMAGE"
+    --password-crypto sha512
+)
+
+if [[ "$HAS_PACKAGES" == "yes" ]]; then
+    echo "Installing ${#PKG_LIST[@]} package(s): $PKG_CSV"
+    VIRT_ARGS+=(--network --install "$PKG_CSV")
+fi
+
+VIRT_ARGS+=(
+    --run "$GUEST_SCRIPT"
+    --root-password "file:$ROOT_PW_FILE"
+    --password "${ADMIN_USER}:file:$ADMIN_PW_FILE"
+)
+
+echo "Injecting credentials and guest settings ($NET_MODE, disable-ipv6=$DISABLE_IPV6)..."
+virt-customize "${VIRT_ARGS[@]}"
 
 OVERLAY_CREATED=0
 echo "Done: '$OVERLAY_IMAGE' is ready to import into libvirt."
