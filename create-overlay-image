@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_IMAGE=""
+OVERLAY_IMAGE=""
+ADMIN_USER=""
+ADMIN_UID=""
+NET_MODE=""
+IFACE=""
+STATIC_IP=""
+GATEWAY=""
+DNS_INPUT=""
+DISABLE_IPV6=""
+
+usage() {
+    cat <<'EOF'
+Usage: create-overlay-image.sh [OPTIONS]
+
+Options:
+  -b, --base FILE          Path to base/template QCOW2 image
+  -o, --overlay FILE       Path for new overlay QCOW2 image
+  -u, --user USERNAME      Administrator username to create/update
+      --uid UID            Optional numeric UID for the administrator user
+  -n, --net MODE           Networking mode: dhcp or static
+  -i, --iface NAME         Guest NIC name (default: 'e*' for Netplan, 'enp1s0' for ifupdown)
+      --ip CIDR            Static IPv4 address with prefix (e.g., 192.168.122.50/24)
+      --gw IP              Default IPv4 gateway (e.g., 192.168.122.1)
+      --dns LIST           Comma- or space-separated DNS servers (default: 1.1.1.1,8.8.8.8)
+  -6, --disable-ipv6       Disable IPv6 in network config and sysctl
+      --enable-ipv6        Keep IPv6 enabled (skips interactive IPv6 prompt)
+  -h, --help               Show this help message
+EOF
+}
+
+# Parse command-line options
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -b|--base)         BASE_IMAGE="${2:-}"; shift 2 ;;
+        -o|--overlay)      OVERLAY_IMAGE="${2:-}"; shift 2 ;;
+        -u|--user)         ADMIN_USER="${2:-}"; shift 2 ;;
+        --uid)             ADMIN_UID="${2:-}"; shift 2 ;;
+        -n|--net)          NET_MODE="${2,,}"; shift 2 ;;
+        -i|--iface)        IFACE="${2:-}"; shift 2 ;;
+        --ip)              STATIC_IP="${2:-}"; shift 2 ;;
+        --gw)              GATEWAY="${2:-}"; shift 2 ;;
+        --dns)             DNS_INPUT="${2:-}"; shift 2 ;;
+        -6|--disable-ipv6) DISABLE_IPV6="yes"; shift ;;
+        --enable-ipv6)     DISABLE_IPV6="no"; shift ;;
+        -h|--help)         usage; exit 0 ;;
+        *) echo "Error: Unknown option '$1'" >&2; usage; exit 1 ;;
+    esac
+done
+
+# Verify required host tools
+for cmd in qemu-img virt-customize realpath; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Error: Required command '$cmd' is not installed." >&2
+        exit 1
+    fi
+done
+
+# Interactive prompts for omitted parameters
+[[ -z "$BASE_IMAGE" ]]    && read -r -p "Base template QCOW2 path: " BASE_IMAGE
+[[ -z "$OVERLAY_IMAGE" ]] && read -r -p "New overlay QCOW2 path: " OVERLAY_IMAGE
+[[ -z "$ADMIN_USER" ]]    && read -r -p "Administrator username: " ADMIN_USER
+
+if [[ -z "$NET_MODE" ]]; then
+    read -r -p "Networking mode [dhcp/static] (default: dhcp): " NET_MODE
+    NET_MODE="${NET_MODE,,}"
+    NET_MODE="${NET_MODE:-dhcp}"
+fi
+
+if [[ "$NET_MODE" != "dhcp" && "$NET_MODE" != "static" ]]; then
+    echo "Error: Networking mode must be 'dhcp' or 'static'." >&2
+    exit 1
+fi
+
+if [[ "$NET_MODE" == "static" ]]; then
+    [[ -z "$STATIC_IP" ]] && read -r -p "Static IPv4 in CIDR format (e.g., 192.168.122.50/24): " STATIC_IP
+    [[ -z "$GATEWAY" ]]   && read -r -p "Default IPv4 gateway (e.g., 192.168.122.1): " GATEWAY
+    [[ -z "$DNS_INPUT" ]] && read -r -p "DNS servers (default: 1.1.1.1,8.8.8.8): " DNS_INPUT
+    DNS_INPUT="${DNS_INPUT:-1.1.1.1,8.8.8.8}"
+
+    if [[ "$STATIC_IP" != */* ]]; then
+        echo "Error: Static IP must include CIDR prefix length (for example, /24)." >&2
+        exit 1
+    fi
+    if [[ -z "$GATEWAY" ]]; then
+        echo "Error: Gateway is required for static networking." >&2
+        exit 1
+    fi
+fi
+
+if [[ -z "$DISABLE_IPV6" ]]; then
+    read -r -p "Disable IPv6? [y/N]: " ipv6_ans
+    case "${ipv6_ans,,}" in
+        y|yes) DISABLE_IPV6="yes" ;;
+        *)     DISABLE_IPV6="no" ;;
+    esac
+fi
+
+# Validate paths and identifiers
+if [[ ! -f "$BASE_IMAGE" ]]; then
+    echo "Error: Base image '$BASE_IMAGE' not found." >&2
+    exit 1
+fi
+if [[ -e "$OVERLAY_IMAGE" ]]; then
+    echo "Error: Overlay image '$OVERLAY_IMAGE' already exists." >&2
+    exit 1
+fi
+if [[ ! "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    echo "Error: Invalid username '$ADMIN_USER'." >&2
+    exit 1
+fi
+if [[ -n "$ADMIN_UID" && ! "$ADMIN_UID" =~ ^[0-9]+$ ]]; then
+    echo "Error: UID must be numeric." >&2
+    exit 1
+fi
+
+# Normalize DNS server lists for both ifupdown and Netplan YAML
+DNS_SPACE="$(echo "$DNS_INPUT" | tr ',' ' ' | xargs)"
+DNS_YAML="$(echo "$DNS_SPACE" | sed 's/ /, /g')"
+
+# Set up secure temporary workspace and automatic cleanup
+TMP_DIR="$(mktemp -d)"
+chmod 700 "$TMP_DIR"
+OVERLAY_CREATED=0
+
+cleanup() {
+    rm -rf "$TMP_DIR"
+    if [[ "$OVERLAY_CREATED" -eq 1 ]]; then
+        rm -f "$OVERLAY_IMAGE"
+    fi
+}
+trap cleanup EXIT
+
+# Capture password silently without storing it in bash history or ps output
+while true; do
+    read -r -s -p "Enter password for root and '${ADMIN_USER}': " ADMIN_PASS
+    echo
+    if [[ -z "$ADMIN_PASS" ]]; then
+        echo "Error: Password cannot be empty." >&2
+        continue
+    fi
+    read -r -s -p "Confirm password: " ADMIN_PASS_CONFIRM
+    echo
+    if [[ "$ADMIN_PASS" != "$ADMIN_PASS_CONFIRM" ]]; then
+        echo "Error: Passwords do not match. Try again." >&2
+        continue
+    fi
+    break
+done
+
+PW_FILE="$TMP_DIR/pw_secret"
+touch "$PW_FILE"
+chmod 600 "$PW_FILE"
+printf '%s\n' "$ADMIN_PASS" > "$PW_FILE"
+unset ADMIN_PASS ADMIN_PASS_CONFIRM
+
+# Build the guest customization script
+GUEST_SCRIPT="$TMP_DIR/guest-setup.sh"
+cat > "$GUEST_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+ADMIN_USER=$(printf '%q' "$ADMIN_USER")
+ADMIN_UID=$(printf '%q' "$ADMIN_UID")
+NET_MODE=$(printf '%q' "$NET_MODE")
+IFACE=$(printf '%q' "$IFACE")
+STATIC_IP=$(printf '%q' "$STATIC_IP")
+GATEWAY=$(printf '%q' "$GATEWAY")
+DNS_SPACE=$(printf '%q' "$DNS_SPACE")
+DNS_YAML=$(printf '%q' "$DNS_YAML")
+DISABLE_IPV6=$(printf '%q' "$DISABLE_IPV6")
+EOF
+
+cat >> "$GUEST_SCRIPT" <<'EOF'
+# 1. Create or update administrator user and grant sudo access
+if ! id -u "$ADMIN_USER" >/dev/null 2>&1; then
+    if [[ -n "$ADMIN_UID" ]]; then
+        useradd -m -u "$ADMIN_UID" -s /bin/bash "$ADMIN_USER"
+    else
+        useradd -m -s /bin/bash "$ADMIN_USER"
+    fi
+elif [[ -n "$ADMIN_UID" ]]; then
+    usermod -u "$ADMIN_UID" "$ADMIN_USER"
+fi
+
+if getent group sudo >/dev/null 2>&1; then
+    usermod -aG sudo "$ADMIN_USER"
+fi
+
+# 2. Configure guest networking (Netplan or /etc/network/interfaces)
+if [[ -d /etc/netplan ]]; then
+    # Prevent cloud-init from overwriting custom network settings on boot
+    if [[ -d /etc/cloud/cloud.cfg.d ]]; then
+        cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<NETCFG
+network: {config: disabled}
+NETCFG
+    fi
+
+    rm -f /etc/netplan/*.yaml
+    NET_IFACE="${IFACE:-e*}"
+
+    {
+        echo "network:"
+        echo "  version: 2"
+        echo "  renderer: networkd"
+        echo "  ethernets:"
+        echo "    primary:"
+        echo "      match:"
+        echo "        name: \"${NET_IFACE}\""
+        if [[ "$NET_MODE" == "dhcp" ]]; then
+            echo "      dhcp4: true"
+            if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                echo "      dhcp6: false"
+                echo "      accept-ra: false"
+                echo "      link-local: []"
+            else
+                echo "      dhcp6: true"
+            fi
+        else
+            echo "      dhcp4: false"
+            echo "      dhcp6: false"
+            if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                echo "      accept-ra: false"
+                echo "      link-local: []"
+            fi
+            echo "      addresses:"
+            echo "        - ${STATIC_IP}"
+            echo "      routes:"
+            echo "        - to: default"
+            echo "          via: ${GATEWAY}"
+            if [[ -n "$DNS_YAML" ]]; then
+                echo "      nameservers:"
+                echo "        addresses: [${DNS_YAML}]"
+            fi
+        fi
+    } > /etc/netplan/01-netcfg.yaml
+    chmod 600 /etc/netplan/01-netcfg.yaml
+else
+    NET_IFACE="${IFACE:-enp1s0}"
+    mkdir -p /etc/network
+    if [[ "$NET_MODE" == "dhcp" ]]; then
+        cat > /etc/network/interfaces <<IFCFG
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ${NET_IFACE}
+allow-hotplug ${NET_IFACE}
+iface ${NET_IFACE} inet dhcp
+IFCFG
+    else
+        cat > /etc/network/interfaces <<IFCFG
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto ${NET_IFACE}
+iface ${NET_IFACE} inet static
+    address ${STATIC_IP}
+    gateway ${GATEWAY}
+    dns-nameservers ${DNS_SPACE}
+IFCFG
+        if [[ ! -L /etc/resolv.conf ]]; then
+            : > /etc/resolv.conf
+            for ns in $DNS_SPACE; do
+                echo "nameserver $ns" >> /etc/resolv.conf
+            done
+        fi
+    fi
+fi
+
+# 3. Apply persistent IPv6 sysctl setting
+if [[ "$DISABLE_IPV6" == "yes" ]]; then
+    mkdir -p /etc/sysctl.d
+    cat > /etc/sysctl.d/99-disable-ipv6.conf <<SYSCTL
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+SYSCTL
+    chmod 644 /etc/sysctl.d/99-disable-ipv6.conf
+else
+    rm -f /etc/sysctl.d/99-disable-ipv6.conf
+fi
+
+# 4. Reset machine-id so each overlay generates a unique ID and DHCP lease on first boot
+: > /etc/machine-id
+if [[ -f /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]]; then
+    rm -f /var/lib/dbus/machine-id
+    ln -s /etc/machine-id /var/lib/dbus/machine-id
+fi
+EOF
+chmod 700 "$GUEST_SCRIPT"
+
+# Create the QCOW2 overlay linked to the absolute path of the base template
+BASE_ABS="$(realpath "$BASE_IMAGE")"
+echo "Creating overlay image '$OVERLAY_IMAGE' backed by '$BASE_ABS'..."
+qemu-img create -f qcow2 -F qcow2 -b "$BASE_ABS" "$OVERLAY_IMAGE"
+OVERLAY_CREATED=1
+
+# Customize the offline overlay image
+echo "Injecting user credentials and networking configuration ($NET_MODE, disable-ipv6=$DISABLE_IPV6)..."
+virt-customize -a "$OVERLAY_IMAGE" \
+    --password-crypto sha512 \
+    --run "$GUEST_SCRIPT" \
+    --root-password "file:$PW_FILE" \
+    --password "${ADMIN_USER}:file:$PW_FILE"
+
+OVERLAY_CREATED=0
+echo "Done: '$OVERLAY_IMAGE' is ready to import into libvirt."
