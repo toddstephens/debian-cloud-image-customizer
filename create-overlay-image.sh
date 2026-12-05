@@ -3,6 +3,10 @@ set -euo pipefail
 
 BASE_IMAGE=""
 OVERLAY_IMAGE=""
+DISK_SIZE=""
+RESIZE_PART=""
+SIZE_MODE_SET=0
+FIRMWARE_MODE=""
 GUEST_HOSTNAME=""
 ADMIN_USER=""
 ADMIN_UID=""
@@ -34,9 +38,12 @@ usage() {
   cat <<'EOF'
 Usage: create-overlay-image.sh [OPTIONS]
 
-Image & User Options:
+Image, Disk Resize & User Options:
   -b, --base FILE             Path to base/template QCOW2 image
   -o, --overlay FILE          Path for new overlay QCOW2 image
+  -s, --size SIZE             Resize overlay disk and root filesystem (e.g., 20G, 50G, +15G)
+      --resize-part NUM       Partition number to expand (default: auto-detect last on disk)
+      --no-resize             Keep base template disk size without prompting
   -H, --hostname FQDN         Guest hostname or FQDN (e.g., web01 or web01.home.arpa)
   -u, --user USERNAME         Administrator username to create/update
       --uid UID               Optional numeric UID for the administrator user
@@ -51,7 +58,7 @@ SSH Key & Host-Key Options:
 
 Guest Networking & Package Options:
   -n, --net MODE              Networking mode: dhcp or static
-  -i, --iface NAME            Guest NIC name (default: 'e*' for Netplan, 'enp1s0' for ifupdown)
+  -i, --iface NAME            Guest NIC name (default: auto-match primary Ethernet NIC)
       --ip CIDR               Static IPv4 address with prefix (e.g., 192.168.122.50/24)
       --gw IP                 Default IPv4 gateway (e.g., 192.168.122.1)
       --dns LIST              Comma- or space-separated DNS servers (default: 1.1.1.1,8.8.8.8)
@@ -64,6 +71,9 @@ Guest Networking & Package Options:
 Libvirt Registration & Boot Options (virt-install):
       --boot                  Register and boot the new VM in libvirt after customization
       --no-boot               Build the overlay image only (skip virt-install prompt)
+  -B, --firmware MODE         VM boot firmware: bios or uefi
+      --bios                  Shorthand for --firmware bios
+      --uefi                  Shorthand for --firmware uefi
       --vm-name NAME          Libvirt VM name (default: short guest hostname)
       --memory MB             VM RAM in MiB (default: 2048)
       --vcpus COUNT           Virtual CPU count (default: 2)
@@ -101,6 +111,20 @@ detect_default_ssh_key() {
   return 1
 }
 
+host_has_uefi_firmware() {
+  if compgen -G "/usr/share/qemu/firmware/*.json" >/dev/null &&
+    grep -ql '"uefi"' /usr/share/qemu/firmware/*.json 2>/dev/null; then
+    return 0
+  fi
+  local fw_dir
+  for fw_dir in /usr/share/OVMF /usr/share/ovmf /usr/share/AAVMF /usr/share/qemu-efi-aarch64; do
+    if [[ -d "$fw_dir" ]] && compgen -G "${fw_dir}/*.fd" >/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Parse command-line options
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -113,6 +137,21 @@ while [[ $# -gt 0 ]]; do
     require_arg "$@"
     OVERLAY_IMAGE="$2"
     shift 2
+    ;;
+  -s | --size)
+    require_arg "$@"
+    DISK_SIZE="$2"
+    SIZE_MODE_SET=1
+    shift 2
+    ;;
+  --resize-part)
+    require_arg "$@"
+    RESIZE_PART="$2"
+    shift 2
+    ;;
+  --no-resize)
+    SIZE_MODE_SET=1
+    shift
     ;;
   -H | --hostname)
     require_arg "$@"
@@ -214,6 +253,19 @@ while [[ $# -gt 0 ]]; do
     BOOT_VM="no"
     shift
     ;;
+  -B | --firmware)
+    require_arg "$@"
+    FIRMWARE_MODE="${2,,}"
+    shift 2
+    ;;
+  --bios)
+    FIRMWARE_MODE="bios"
+    shift
+    ;;
+  --uefi)
+    FIRMWARE_MODE="uefi"
+    shift
+    ;;
   --vm-name)
     require_arg "$@"
     VM_NAME="$2"
@@ -264,9 +316,14 @@ for cmd in qemu-img virt-customize realpath; do
   fi
 done
 
-# Interactive prompts for omitted image, hostname, and user parameters
+# Interactive prompts for omitted parameters
 [[ -z "$BASE_IMAGE" ]] && read -r -p "Base template QCOW2 path: " BASE_IMAGE
 [[ -z "$OVERLAY_IMAGE" ]] && read -r -p "New overlay QCOW2 path: " OVERLAY_IMAGE
+
+if [[ "$SIZE_MODE_SET" -eq 0 ]]; then
+  read -r -p "Target disk size (e.g., 20G or +10G, press Enter to keep template size): " DISK_SIZE
+  DISK_SIZE="${DISK_SIZE//[[:space:]]/}"
+fi
 
 if [[ -z "$GUEST_HOSTNAME" ]]; then
   default_host="$(basename "${OVERLAY_IMAGE:-debian-vm}")"
@@ -399,12 +456,17 @@ fi
 
 SHORT_HOST="${GUEST_HOSTNAME%%.*}"
 
-# Interactive prompt for optional virt-install registration and boot
+# Interactive prompt for optional virt-install registration, firmware, and resources
 if [[ -z "$BOOT_VM" ]]; then
   read -r -p "Register and boot new VM in libvirt now? [y/N]: " boot_ans
   case "${boot_ans,,}" in
   y | yes)
     BOOT_VM="yes"
+    if [[ -z "$FIRMWARE_MODE" ]]; then
+      read -r -p "Boot firmware mode [bios/uefi] (default: bios): " FIRMWARE_MODE
+      FIRMWARE_MODE="${FIRMWARE_MODE,,}"
+      FIRMWARE_MODE="${FIRMWARE_MODE:-bios}"
+    fi
     if [[ -z "$VM_NAME" ]]; then
       read -r -p "Libvirt VM name (default: ${SHORT_HOST}): " VM_NAME
     fi
@@ -422,9 +484,13 @@ if [[ -z "$BOOT_VM" ]]; then
     BOOT_VM="no"
     ;;
   esac
+elif [[ "$BOOT_VM" == "yes" && -z "$FIRMWARE_MODE" ]]; then
+  read -r -p "Boot firmware mode [bios/uefi] (default: bios): " FIRMWARE_MODE
+  FIRMWARE_MODE="${FIRMWARE_MODE,,}"
+  FIRMWARE_MODE="${FIRMWARE_MODE:-bios}"
 fi
 
-# Validate paths, hostname, user, and libvirt parameters before password prompts
+# Validate paths, sizes, firmware, hostname, user, and libvirt parameters before password prompts
 if [[ ! -f "$BASE_IMAGE" ]]; then
   echo "Error: Base image '$BASE_IMAGE' not found." >&2
   exit 1
@@ -436,6 +502,18 @@ fi
 OVERLAY_ABS="$(realpath -m "$OVERLAY_IMAGE")"
 if [[ ! -d "$(dirname "$OVERLAY_ABS")" ]]; then
   echo "Error: Parent directory '$(dirname "$OVERLAY_ABS")' does not exist." >&2
+  exit 1
+fi
+if [[ -n "$DISK_SIZE" && ! "$DISK_SIZE" =~ ^\+?[0-9]+([.][0-9]+)?[KMGTPE]$ ]]; then
+  echo "Error: Invalid disk size '$DISK_SIZE' (include a unit like 20G, 50G, or +10G)." >&2
+  exit 1
+fi
+if [[ -n "$RESIZE_PART" && ! "$RESIZE_PART" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: --resize-part must be a positive partition number." >&2
+  exit 1
+fi
+if [[ -n "$FIRMWARE_MODE" && "$FIRMWARE_MODE" != "bios" && "$FIRMWARE_MODE" != "uefi" ]]; then
+  echo "Error: Firmware mode must be 'bios' or 'uefi' (got '$FIRMWARE_MODE')." >&2
   exit 1
 fi
 if [[ "${#GUEST_HOSTNAME}" -gt 253 || ! "$GUEST_HOSTNAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]; then
@@ -459,6 +537,20 @@ if [[ "$BOOT_VM" == "yes" ]]; then
   if ! command -v virt-install >/dev/null 2>&1; then
     echo "Error: 'virt-install' is not installed (install package 'virtinst')." >&2
     exit 1
+  fi
+
+  FIRMWARE_MODE="${FIRMWARE_MODE:-bios}"
+  if [[ "$FIRMWARE_MODE" == "uefi" && ("$LIBVIRT_URI" == "qemu:///system" || "$LIBVIRT_URI" == "qemu:///session") ]]; then
+    if ! host_has_uefi_firmware; then
+      echo "Error: UEFI firmware not found on this host. Install it first: sudo apt install ovmf" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "$FIRMWARE_MODE" == "uefi" ]]; then
+    BOOT_FIRMWARE_ARG="uefi"
+  else
+    BOOT_FIRMWARE_ARG="uefi=off"
   fi
 
   VM_NAME="${VM_NAME:-$SHORT_HOST}"
@@ -503,12 +595,25 @@ if [[ "$BOOT_VM" == "yes" ]]; then
   fi
 fi
 
-# Set up secure temporary workspace and automatic cleanup early
+# Set up secure temporary workspace, NBD tracking, and automatic cleanup
 TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 OVERLAY_CREATED=0
+ACTIVE_NBD=""
+
+disconnect_nbd() {
+  if [[ -d "${TMP_DIR:-}/fs_mnt" ]] && mountpoint -q "${TMP_DIR}/fs_mnt" 2>/dev/null; then
+    umount "${TMP_DIR}/fs_mnt" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${ACTIVE_NBD:-}" ]]; then
+    qemu-nbd --disconnect "$ACTIVE_NBD" >/dev/null 2>&1 || true
+    udevadm settle >/dev/null 2>&1 || sleep 1
+    ACTIVE_NBD=""
+  fi
+}
 
 cleanup() {
+  disconnect_nbd
   rm -rf "$TMP_DIR"
   if [[ "$OVERLAY_CREATED" -eq 1 ]]; then
     rm -f "$OVERLAY_ABS"
@@ -639,9 +744,10 @@ elif [[ -n "$PACKAGE_FILE" ]]; then
   echo "Warning: '$PACKAGE_FILE' had no active package names; skipping package install." >&2
 fi
 
-# Normalize DNS server lists for both ifupdown and Netplan YAML
+# Normalize DNS server lists across ifupdown, systemd-networkd, Netplan, and NetworkManager
 DNS_SPACE="$(echo "$DNS_INPUT" | tr ',' ' ' | xargs)"
 DNS_YAML="$(echo "$DNS_SPACE" | sed 's/ /, /g')"
+DNS_SEMI="$(echo "$DNS_SPACE" | tr ' ' ';')"
 
 # Capture root password silently
 while true; do
@@ -689,6 +795,132 @@ printf '%s\n' "$ROOT_PASS" >"$ROOT_PW_FILE"
 printf '%s\n' "$ADMIN_PASS" >"$ADMIN_PW_FILE"
 unset ROOT_PASS ROOT_PASS_CONFIRM ADMIN_PASS ADMIN_PASS_CONFIRM
 
+# Offline partition + filesystem expansion helper via qemu-nbd
+expand_overlay_offline() {
+  if [[ "$EUID" -ne 0 ]]; then
+    return 1
+  fi
+  for tool in qemu-nbd sfdisk blkid; do
+    command -v "$tool" >/dev/null 2>&1 || return 1
+  done
+  if [[ ! -d /sys/class/block/nbd0 ]]; then
+    modprobe nbd max_part=16 >/dev/null 2>&1 || return 1
+    udevadm settle >/dev/null 2>&1 || sleep 1
+  fi
+
+  local free_nbd="" nbd_path nbd_name
+  for nbd_path in /sys/class/block/nbd[0-9]*; do
+    [[ -e "$nbd_path" ]] || continue
+    nbd_name="$(basename "$nbd_path")"
+    [[ "$nbd_name" =~ ^nbd[0-9]+$ ]] || continue
+    if [[ ! -e "${nbd_path}/pid" ]]; then
+      free_nbd="/dev/${nbd_name}"
+      break
+    fi
+  done
+  [[ -n "$free_nbd" ]] || return 1
+
+  ACTIVE_NBD="$free_nbd"
+  qemu-nbd --connect="$ACTIVE_NBD" --format=qcow2 "$OVERLAY_ABS"
+  udevadm settle >/dev/null 2>&1 || sleep 1
+  partprobe "$ACTIVE_NBD" >/dev/null 2>&1 || partx -u "$ACTIVE_NBD" >/dev/null 2>&1 || true
+  udevadm settle >/dev/null 2>&1 || sleep 1
+
+  local nbd_base target_part_num="" target_part_dev="" max_start=-1
+  local pdir pnum pstart psize pdev
+  nbd_base="$(basename "$ACTIVE_NBD")"
+
+  for pdir in "/sys/class/block/${nbd_base}/${nbd_base}p"*; do
+    [[ -d "$pdir" && -f "${pdir}/partition" && -f "${pdir}/start" ]] || continue
+    pnum="$(<"${pdir}/partition")"
+    pstart="$(<"${pdir}/start")"
+    psize="$(<"${pdir}/size")"
+    pdev="/dev/$(basename "$pdir")"
+    if [[ -n "$RESIZE_PART" ]]; then
+      if [[ "$pnum" == "$RESIZE_PART" ]]; then
+        target_part_num="$pnum"
+        target_part_dev="$pdev"
+        break
+      fi
+    else
+      [[ "$psize" -le 2 ]] && continue
+      if ((pstart > max_start)); then
+        max_start="$pstart"
+        target_part_num="$pnum"
+        target_part_dev="$pdev"
+      fi
+    fi
+  done
+
+  if [[ -z "$target_part_num" || ! -b "$target_part_dev" ]]; then
+    echo "Warning: Could not identify target partition on '$ACTIVE_NBD' for offline expansion." >&2
+    disconnect_nbd
+    return 1
+  fi
+
+  local fstype pt_type
+  fstype="$(blkid -s TYPE -o value "$target_part_dev" || true)"
+  if [[ "$fstype" == "swap" ]]; then
+    echo "Warning: Trailing partition ${target_part_num} is swap; cannot expand root past swap automatically." >&2
+    disconnect_nbd
+    return 0
+  fi
+
+  pt_type="$(blkid -s PTTYPE -o value "$ACTIVE_NBD" || true)"
+  if [[ "$pt_type" == "gpt" ]]; then
+    sfdisk --relocate gpt-bak-std "$ACTIVE_NBD" >/dev/null 2>&1 || true
+  fi
+
+  echo "Expanding partition ${target_part_num} (${fstype:-unknown}) to fill ${DISK_SIZE}..."
+  if command -v growpart >/dev/null 2>&1; then
+    growpart "$ACTIVE_NBD" "$target_part_num" >/dev/null 2>&1 || true
+  else
+    echo ", +" | sfdisk -N "$target_part_num" --force "$ACTIVE_NBD" >/dev/null
+  fi
+  partprobe "$ACTIVE_NBD" >/dev/null 2>&1 || partx -u "$ACTIVE_NBD" >/dev/null 2>&1 || blockdev --rereadpt "$ACTIVE_NBD" >/dev/null 2>&1 || true
+  udevadm settle >/dev/null 2>&1 || sleep 1
+
+  case "$fstype" in
+  ext2 | ext3 | ext4)
+    local fsck_rc=0
+    e2fsck -fy "$target_part_dev" >/dev/null 2>&1 || fsck_rc=$?
+    if ((fsck_rc > 2)); then
+      echo "Error: e2fsck failed on '$target_part_dev' (exit code $fsck_rc)." >&2
+      exit 1
+    fi
+    resize2fs "$target_part_dev"
+    ;;
+  xfs)
+    if command -v xfs_growfs >/dev/null 2>&1; then
+      mkdir -p "$TMP_DIR/fs_mnt"
+      mount "$target_part_dev" "$TMP_DIR/fs_mnt"
+      xfs_growfs "$TMP_DIR/fs_mnt" >/dev/null
+      umount "$TMP_DIR/fs_mnt"
+    else
+      disconnect_nbd
+      return 1
+    fi
+    ;;
+  btrfs)
+    if command -v btrfs >/dev/null 2>&1; then
+      mkdir -p "$TMP_DIR/fs_mnt"
+      mount "$target_part_dev" "$TMP_DIR/fs_mnt"
+      btrfs filesystem resize max "$TMP_DIR/fs_mnt" >/dev/null
+      umount "$TMP_DIR/fs_mnt"
+    else
+      disconnect_nbd
+      return 1
+    fi
+    ;;
+  *)
+    echo "Warning: Partition ${target_part_num} expanded, but filesystem '${fstype:-unknown}' must be grown inside the guest." >&2
+    ;;
+  esac
+
+  disconnect_nbd
+  return 0
+}
+
 # Build the guest customization script
 GUEST_SCRIPT="$TMP_DIR/guest-setup.sh"
 cat >"$GUEST_SCRIPT" <<EOF
@@ -705,6 +937,7 @@ STATIC_IP=$(printf '%q' "$STATIC_IP")
 GATEWAY=$(printf '%q' "$GATEWAY")
 DNS_SPACE=$(printf '%q' "$DNS_SPACE")
 DNS_YAML=$(printf '%q' "$DNS_YAML")
+DNS_SEMI=$(printf '%q' "$DNS_SEMI")
 DISABLE_IPV6=$(printf '%q' "$DISABLE_IPV6")
 HAS_PACKAGES=$(printf '%q' "$HAS_PACKAGES")
 REGEN_HOST_KEYS=$(printf '%q' "$REGEN_HOST_KEYS")
@@ -712,6 +945,25 @@ HAS_SSH_KEYS=$(printf '%q' "$HAS_SSH_KEYS")
 EOF
 
 cat >>"$GUEST_SCRIPT" <<'EOF'
+is_unit_enabled() {
+    local unit="$1"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "$unit" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+write_static_resolv_if_unmanaged() {
+    [[ -z "$DNS_SPACE" ]] && return 0
+    if ! is_unit_enabled systemd-resolved.service && [[ ! -L /etc/resolv.conf ]]; then
+        : > /etc/resolv.conf
+        local ns
+        for ns in $DNS_SPACE; do
+            echo "nameserver $ns" >> /etc/resolv.conf
+        done
+    fi
+}
+
 # 1. Align /etc/hosts with hostname and keep cloud-init from overwriting it
 if [[ "$GUEST_HOSTNAME" == *.* ]]; then
     HOSTS_LINE="127.0.1.1 ${GUEST_HOSTNAME} ${SHORT_HOST}"
@@ -733,6 +985,9 @@ if [[ -d /etc/cloud/cloud.cfg.d ]]; then
     cat > /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg <<HOSTCFG
 preserve_hostname: true
 HOSTCFG
+    cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<NETCFG
+network: {config: disabled}
+NETCFG
 fi
 
 # 2. Create or update administrator user and grant sudo access
@@ -750,58 +1005,168 @@ if getent group sudo >/dev/null 2>&1; then
     usermod -aG sudo "$ADMIN_USER"
 fi
 
-# 3. Configure guest networking (Netplan or /etc/network/interfaces)
-if [[ -d /etc/netplan ]]; then
-    if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-        cat > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg <<NETCFG
-network: {config: disabled}
-NETCFG
-    fi
-
-    rm -f /etc/netplan/*.yaml
-    NET_IFACE="${IFACE:-e*}"
-
-    {
-        echo "network:"
-        echo "  version: 2"
-        echo "  renderer: networkd"
-        echo "  ethernets:"
-        echo "    primary:"
-        echo "      match:"
-        echo "        name: \"${NET_IFACE}\""
-        if [[ "$NET_MODE" == "dhcp" ]]; then
-            echo "      dhcp4: true"
-            if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                echo "      dhcp6: false"
-                echo "      accept-ra: false"
-                echo "      link-local: []"
-            else
-                echo "      dhcp6: true"
-            fi
-        else
-            echo "      dhcp4: false"
-            echo "      dhcp6: false"
-            if [[ "$DISABLE_IPV6" == "yes" ]]; then
-                echo "      accept-ra: false"
-                echo "      link-local: []"
-            fi
-            echo "      addresses:"
-            echo "        - ${STATIC_IP}"
-            echo "      routes:"
-            echo "        - to: default"
-            echo "          via: ${GATEWAY}"
-            if [[ -n "$DNS_YAML" ]]; then
-                echo "      nameservers:"
-                echo "        addresses: [${DNS_YAML}]"
-            fi
-        fi
-    } > /etc/netplan/01-netcfg.yaml
-    chmod 600 /etc/netplan/01-netcfg.yaml
+# 3. Detect active guest network stack and write matching configuration
+NET_BACKEND=""
+if command -v netplan >/dev/null 2>&1 && [[ -d /etc/netplan ]]; then
+    NET_BACKEND="netplan"
+elif is_unit_enabled NetworkManager.service && command -v nmcli >/dev/null 2>&1; then
+    NET_BACKEND="networkmanager"
+elif is_unit_enabled systemd-networkd.service; then
+    NET_BACKEND="networkd"
+elif command -v ifup >/dev/null 2>&1 || is_unit_enabled networking.service; then
+    NET_BACKEND="ifupdown"
+elif [[ -d /etc/systemd/network ]]; then
+    NET_BACKEND="networkd"
 else
-    NET_IFACE="${IFACE:-enp1s0}"
-    mkdir -p /etc/network
-    if [[ "$NET_MODE" == "dhcp" ]]; then
-        cat > /etc/network/interfaces <<IFCFG
+    NET_BACKEND="ifupdown"
+fi
+echo "Configuring guest networking via detected backend: ${NET_BACKEND}"
+
+if [[ "$NET_MODE" == "static" ]] && is_unit_enabled dhcpcd.service; then
+    systemctl disable dhcpcd.service >/dev/null 2>&1 || true
+fi
+
+case "$NET_BACKEND" in
+    netplan)
+        rm -f /etc/netplan/*.yaml /etc/systemd/network/*.network
+        NET_IFACE="${IFACE:-e*}"
+        {
+            echo "network:"
+            echo "  version: 2"
+            echo "  renderer: networkd"
+            echo "  ethernets:"
+            echo "    primary:"
+            echo "      match:"
+            echo "        name: \"${NET_IFACE}\""
+            if [[ "$NET_MODE" == "dhcp" ]]; then
+                echo "      dhcp4: true"
+                if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    echo "      dhcp6: false"
+                    echo "      accept-ra: false"
+                    echo "      link-local: []"
+                else
+                    echo "      dhcp6: true"
+                fi
+            else
+                echo "      dhcp4: false"
+                echo "      dhcp6: false"
+                if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    echo "      accept-ra: false"
+                    echo "      link-local: []"
+                fi
+                echo "      addresses:"
+                echo "        - ${STATIC_IP}"
+                echo "      routes:"
+                echo "        - to: default"
+                echo "          via: ${GATEWAY}"
+                if [[ -n "$DNS_YAML" ]]; then
+                    echo "      nameservers:"
+                    echo "        addresses: [${DNS_YAML}]"
+                fi
+            fi
+        } > /etc/netplan/01-netcfg.yaml
+        chmod 600 /etc/netplan/01-netcfg.yaml
+        netplan generate >/dev/null 2>&1 || true
+        [[ "$NET_MODE" == "static" ]] && write_static_resolv_if_unmanaged
+        ;;
+
+    networkd)
+        mkdir -p /etc/systemd/network
+        rm -f /etc/systemd/network/*.network /etc/network/interfaces.d/* 2>/dev/null || true
+        NET_MATCH="${IFACE:-en* eth*}"
+        {
+            echo "[Match]"
+            echo "Name=${NET_MATCH}"
+            echo
+            echo "[Network]"
+            if [[ "$NET_MODE" == "dhcp" ]]; then
+                if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    echo "DHCP=ipv4"
+                    echo "IPv6AcceptRA=no"
+                    echo "LinkLocalAddressing=ipv4"
+                else
+                    echo "DHCP=yes"
+                fi
+            else
+                echo "DHCP=no"
+                echo "Address=${STATIC_IP}"
+                echo "Gateway=${GATEWAY}"
+                for ns in $DNS_SPACE; do
+                    echo "DNS=${ns}"
+                done
+                if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                    echo "IPv6AcceptRA=no"
+                    echo "LinkLocalAddressing=no"
+                fi
+            fi
+        } > /etc/systemd/network/05-primary.network
+        chmod 644 /etc/systemd/network/05-primary.network
+        systemctl enable systemd-networkd.service >/dev/null 2>&1 || true
+        if ! is_unit_enabled networking.service && [[ -d /etc/network ]]; then
+            cat > /etc/network/interfaces <<IFNOTE
+# Networking on this VM is managed by systemd-networkd.
+# Active configuration: /etc/systemd/network/05-primary.network
+IFNOTE
+        fi
+        [[ "$NET_MODE" == "static" ]] && write_static_resolv_if_unmanaged
+        ;;
+
+    networkmanager)
+        mkdir -p /etc/NetworkManager/system-connections
+        if compgen -G "/etc/NetworkManager/system-connections/*" >/dev/null; then
+            grep -l 'type=ethernet' /etc/NetworkManager/system-connections/* 2>/dev/null | xargs -r rm -f
+        fi
+        rm -f /etc/network/interfaces.d/* 2>/dev/null || true
+        if [[ -f /etc/network/interfaces ]]; then
+            cat > /etc/network/interfaces <<NMLO
+auto lo
+iface lo inet loopback
+NMLO
+        fi
+        CONN_UUID="$(< /proc/sys/kernel/random/uuid)"
+        {
+            echo "[connection]"
+            echo "id=primary"
+            echo "uuid=${CONN_UUID}"
+            echo "type=ethernet"
+            echo "autoconnect=true"
+            [[ -n "$IFACE" ]] && echo "interface-name=${IFACE}"
+            echo
+            echo "[ethernet]"
+            echo
+            echo "[ipv4]"
+            if [[ "$NET_MODE" == "dhcp" ]]; then
+                echo "method=auto"
+            else
+                echo "method=manual"
+                echo "address1=${STATIC_IP},${GATEWAY}"
+                [[ -n "$DNS_SEMI" ]] && echo "dns=${DNS_SEMI};"
+            fi
+            echo
+            echo "[ipv6]"
+            if [[ "$DISABLE_IPV6" == "yes" ]]; then
+                echo "method=disabled"
+            else
+                echo "method=auto"
+            fi
+        } > /etc/NetworkManager/system-connections/primary.nmconnection
+        chmod 600 /etc/NetworkManager/system-connections/primary.nmconnection
+        ;;
+
+    ifupdown)
+        mkdir -p /etc/network /etc/network/interfaces.d
+        EXISTING_NIC=""
+        if [[ -z "$IFACE" && -f /etc/network/interfaces ]]; then
+            EXISTING_NIC="$(awk '$1 == "iface" && $2 != "lo" {print $2; exit}' /etc/network/interfaces || true)"
+        fi
+        rm -f /etc/network/interfaces.d/*
+        if is_unit_enabled systemd-networkd.service; then
+            systemctl disable systemd-networkd.service >/dev/null 2>&1 || true
+        fi
+        NET_IFACE="${IFACE:-${EXISTING_NIC:-enp1s0}}"
+
+        if [[ "$NET_MODE" == "dhcp" ]]; then
+            cat > /etc/network/interfaces <<IFCFG
 source /etc/network/interfaces.d/*
 
 auto lo
@@ -811,8 +1176,8 @@ auto ${NET_IFACE}
 allow-hotplug ${NET_IFACE}
 iface ${NET_IFACE} inet dhcp
 IFCFG
-    else
-        cat > /etc/network/interfaces <<IFCFG
+        else
+            cat > /etc/network/interfaces <<IFCFG
 source /etc/network/interfaces.d/*
 
 auto lo
@@ -824,14 +1189,43 @@ iface ${NET_IFACE} inet static
     gateway ${GATEWAY}
     dns-nameservers ${DNS_SPACE}
 IFCFG
-        if [[ ! -L /etc/resolv.conf ]]; then
-            : > /etc/resolv.conf
-            for ns in $DNS_SPACE; do
-                echo "nameserver $ns" >> /etc/resolv.conf
-            done
+            write_static_resolv_if_unmanaged
         fi
-    fi
+
+        # Auto-align NIC name on boot (e.g., ens3 on BIOS i440fx vs enp1s0 on UEFI q35) when -i was not pinned
+        if [[ -z "$IFACE" ]] && command -v systemctl >/dev/null 2>&1; then
+            mkdir -p /usr/local/sbin
+            cat > /usr/local/sbin/sync-ifupdown-nic.sh <<'NICSYNC'
+#!/usr/bin/env bash
+set -euo pipefail
+udevadm settle --timeout=5 >/dev/null 2>&1 || true
+cfg_nic="$(awk '$1 == "iface" && $2 != "lo" {print $2; exit}' /etc/network/interfaces || true)"
+[[ -z "$cfg_nic" || -e "/sys/class/net/${cfg_nic}" ]] && exit 0
+real_nic="$(ls -1 /sys/class/net | grep -E '^(en|eth)' | head -n 1 || true)"
+if [[ -n "$real_nic" && "$real_nic" != "$cfg_nic" ]]; then
+    sed -i -E "s/\b${cfg_nic}\b/${real_nic}/g" /etc/network/interfaces
 fi
+NICSYNC
+            chmod 755 /usr/local/sbin/sync-ifupdown-nic.sh
+            cat > /etc/systemd/system/sync-ifupdown-nic.service <<'NICUNIT'
+[Unit]
+Description=Align /etc/network/interfaces NIC name with detected Ethernet interface
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Before=network-pre.target networking.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sync-ifupdown-nic.sh
+
+[Install]
+WantedBy=multi-user.target
+NICUNIT
+            systemctl enable sync-ifupdown-nic.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 
 # 4. Apply persistent IPv6 sysctl setting
 if [[ "$DISABLE_IPV6" == "yes" ]]; then
@@ -893,6 +1287,17 @@ echo "Creating overlay image '$OVERLAY_ABS' backed by '$BASE_ABS'..."
 qemu-img create -f qcow2 -F qcow2 -b "$BASE_ABS" "$OVERLAY_ABS"
 OVERLAY_CREATED=1
 
+# Resize virtual disk and expand partition + filesystem if requested
+NEED_FIRSTBOOT_RESIZE="no"
+if [[ -n "$DISK_SIZE" ]]; then
+  echo "Resizing overlay virtual disk to '$DISK_SIZE'..."
+  qemu-img resize "$OVERLAY_ABS" "$DISK_SIZE"
+  if ! expand_overlay_offline; then
+    echo "Note: Host NBD offline resize unavailable; scheduling partition and filesystem resize on first boot."
+    NEED_FIRSTBOOT_RESIZE="yes"
+  fi
+fi
+
 # Assemble virt-customize arguments in execution order
 VIRT_ARGS=(
   -a "$OVERLAY_ABS"
@@ -900,12 +1305,39 @@ VIRT_ARGS=(
   --hostname "$GUEST_HOSTNAME"
 )
 
+if [[ "$NEED_FIRSTBOOT_RESIZE" == "yes" ]]; then
+  FB_RESIZE="$TMP_DIR/firstboot-resize.sh"
+  cat >"$FB_RESIZE" <<'FBRESIZE'
+#!/usr/bin/env bash
+set -euo pipefail
+root_src="$(findmnt -n -o SOURCE /)"
+disk_dev="/dev/$(lsblk -no PKNAME "$root_src" | head -n 1)"
+part_num="$(cat "/sys/class/block/$(basename "$root_src")/partition")"
+if command -v sfdisk >/dev/null 2>&1; then
+    sfdisk --relocate gpt-bak-std "$disk_dev" >/dev/null 2>&1 || true
+fi
+if command -v growpart >/dev/null 2>&1; then
+    growpart "$disk_dev" "$part_num" || true
+else
+    echo ", +" | sfdisk -N "$part_num" --force "$disk_dev"
+    partx -u "$disk_dev" >/dev/null 2>&1 || true
+fi
+fstype="$(findmnt -n -o FSTYPE /)"
+case "$fstype" in
+    ext2|ext3|ext4) resize2fs "$root_src" ;;
+    xfs)            xfs_growfs / ;;
+    btrfs)          btrfs filesystem resize max / ;;
+esac
+FBRESIZE
+  chmod 700 "$FB_RESIZE"
+  VIRT_ARGS+=(--firstboot "$FB_RESIZE")
+fi
+
 if [[ "$HAS_PACKAGES" == "yes" ]]; then
   echo "Installing ${#PKG_LIST[@]} package(s): $PKG_CSV"
   VIRT_ARGS+=(--network --install "$PKG_CSV")
 fi
 
-# Run guest setup BEFORE --ssh-inject so ADMIN_USER and its final UID exist first
 VIRT_ARGS+=(--run "$GUEST_SCRIPT")
 
 if [[ "$HAS_SSH_KEYS" == "yes" ]]; then
@@ -923,7 +1355,7 @@ VIRT_ARGS+=(
   --password "${ADMIN_USER}:file:$ADMIN_PW_FILE"
 )
 
-echo "Customizing '$OVERLAY_ABS' (hostname=$GUEST_HOSTNAME, net=$NET_MODE, disable-ipv6=$DISABLE_IPV6, regen-host-keys=$REGEN_HOST_KEYS)..."
+echo "Customizing '$OVERLAY_ABS' (hostname=$GUEST_HOSTNAME, net=$NET_MODE, disable-ipv6=$DISABLE_IPV6)..."
 virt-customize "${VIRT_ARGS[@]}"
 
 # Mark overlay complete so a subsequent virt-install error does not delete the finished disk
@@ -932,13 +1364,14 @@ echo "Overlay image ready: $OVERLAY_ABS"
 
 # Optionally register and boot the VM in libvirt
 if [[ "$BOOT_VM" == "yes" ]]; then
-  echo "Registering and starting VM '$VM_NAME' on '$LIBVIRT_URI' (${VM_VCPUS} vCPUs, ${VM_MEMORY} MiB RAM, os-variant=${OS_VARIANT})..."
+  echo "Registering and starting VM '$VM_NAME' on '$LIBVIRT_URI' (firmware=${FIRMWARE_MODE}, ${VM_VCPUS} vCPUs, ${VM_MEMORY} MiB RAM, os-variant=${OS_VARIANT})..."
   if ! virt-install \
     --connect "$LIBVIRT_URI" \
     --name "$VM_NAME" \
     --memory "$VM_MEMORY" \
     --vcpus "$VM_VCPUS" \
     --os-variant "$OS_VARIANT" \
+    --boot "$BOOT_FIRMWARE_ARG" \
     --import \
     --disk "path=${OVERLAY_ABS},format=qcow2,bus=virtio" \
     --network "$NET_ARG" \
@@ -946,5 +1379,11 @@ if [[ "$BOOT_VM" == "yes" ]]; then
     echo "Warning: virt-install failed, but your customized image was preserved at '$OVERLAY_ABS'." >&2
     exit 1
   fi
-  echo "VM '$VM_NAME' is running. Attach console with: virsh --connect $LIBVIRT_URI console $VM_NAME"
+  echo "VM '$VM_NAME' is running (${FIRMWARE_MODE^^}). Attach console with: virsh --connect $LIBVIRT_URI console $VM_NAME"
+elif [[ -n "$FIRMWARE_MODE" ]]; then
+  if [[ "$FIRMWARE_MODE" == "uefi" ]]; then
+    echo "Tip: When importing manually with virt-install, pass '--boot uefi'."
+  else
+    echo "Tip: When importing manually with virt-install, pass '--boot uefi=off'."
+  fi
 fi
